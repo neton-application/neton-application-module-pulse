@@ -36,7 +36,7 @@ kotlin {
                 // The msgtrans long-connection ingest transport. It brings com.netonstream:io (the
                 // renamed neton-io) through its api dependency; the old neton-io coordinate must not be
                 // added beside it, both hold the neton.io packages.
-                implementation("com.netonstream:msgtrans:0.5.0")
+                implementation("com.netonstream:msgtrans:0.5.1")
                 implementation(libs.kotlinx.serialization.json)
                 implementation(libs.kotlinx.coroutines.core)
             }
@@ -65,8 +65,11 @@ dependencies {
 
 ksp { arg("neton.moduleId", "pulse") }
 
+val kspHost = if (System.getProperty("os.name").startsWith("Mac", ignoreCase = true)) "macosArm64" else "linuxX64"
+val kspHostTask = "kspKotlin" + kspHost.replaceFirstChar { it.uppercase() }
+
 afterEvaluate {
-    val kspOut = file("build/generated/ksp/macosArm64/macosArm64Main/kotlin")
+    val kspOut = file("build/generated/ksp/$kspHost/${kspHost}Main/kotlin")
     kotlin.sourceSets.named("commonMain") { kotlin.srcDir(kspOut) }
     listOf("macosArm64Main", "linuxX64Main", "linuxArm64Main").forEach { name ->
         kotlin.sourceSets.findByName(name)?.let { ss ->
@@ -75,9 +78,9 @@ afterEvaluate {
         }
     }
 }
-tasks.matching { it.name == "compileCommonMainKotlinMetadata" }.configureEach { dependsOn("kspKotlinMacosArm64") }
-tasks.matching { it.name.matches(Regex("compileKotlin(MacosArm64|LinuxX64|LinuxArm64)")) }.configureEach { dependsOn("kspKotlinMacosArm64") }
-tasks.matching { it.name.matches(Regex("kspKotlin(LinuxX64|LinuxArm64)")) }.configureEach { dependsOn("kspKotlinMacosArm64") }
+tasks.matching { it.name == "compileCommonMainKotlinMetadata" }.configureEach { dependsOn(kspHostTask) }
+tasks.matching { it.name.matches(Regex("compileKotlin(MacosArm64|LinuxX64|LinuxArm64)")) }.configureEach { dependsOn(kspHostTask) }
+tasks.matching { it.name.matches(Regex("kspKotlin(MacosArm64|LinuxX64|LinuxArm64)")) && it.name != kspHostTask }.configureEach { dependsOn(kspHostTask) }
 
 extra["neton.migration.moduleId"] = "pulse"
 extra["neton.migration.dialects"] = listOf("postgresql")

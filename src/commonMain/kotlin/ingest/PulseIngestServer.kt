@@ -4,48 +4,36 @@ package ingest
 
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.toKString
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.Dispatchers
-import msgtrans.transport.Transport
-import msgtrans.transport.ConnectionConfig
-import neton.core.component.NetonLifecycle
+import neton.core.annotations.Service
+import neton.core.service.DrainableService
+import neton.core.service.ServiceReadiness
+import msgtrans.transport.Connection
 import neton.logging.Logger
 import logic.PulseAppLogic
 import logic.PulseConnectionLogic
 import queue.PulseQueue
 import logic.UpdateCheckResult
 import platform.posix.getenv
-import kotlin.native.concurrent.TransferMode
-import kotlin.native.concurrent.Worker
 
-/**
- * The msgtrans long-connection ingest endpoint. Registered on the Neton lifecycle:
- * - start(): spins a dedicated worker thread running the neton-io reactor and a msgtrans server;
- *   each client request (an event batch) is handed to the main-scope enqueue coroutine over a
- *   thread-safe channel and acknowledged immediately. The enqueue coroutine RPUSHes the batch onto
- *   Redis (the client's Redis rethis client is used only on the main scope, never on the reactor
- *   thread).
- * - stop(): closes the enqueue scope and terminates the reactor worker.
- *
- * Two network stacks coexist in one process (hyper4k/Tokio for HTTP, neton-io for ingest); each
- * owns its own threads.
- */
+/** One reactor and a fresh set of bounded request queues per service generation. */
+@Service("pulse-msgtrans-ingest")
 class PulseIngestServer(
     private val queue: PulseQueue,
     private val apps: PulseAppLogic,
     private val connections: PulseConnectionLogic,
     private val log: Logger,
+    private val readiness: ServiceReadiness,
     private val host: String = defaultHost(),
     private val port: Int = defaultPort(),
-) : NetonLifecycle {
+) : DrainableService {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val listener = PulseListener(host, port, {
+        log.info("pulse msgtrans ingest listening on $host:$port (queue=${PulseQueue.WORK})")
+        readiness.ready()
+    }, ::configureConnection)
+
     /**
      * Batches waiting to be put on Redis, each carrying the deferred the reactor is suspended on.
      *
@@ -67,14 +55,32 @@ class PulseIngestServer(
     private val clientConnectRequests = Channel<ClientConnectQuery>(capacity = 256)
     private val heartbeats = Channel<HeartbeatQuery>(capacity = 1024)
     private val disconnects = Channel<String>(capacity = 1024)
-    private var worker: Worker? = null
 
-    override suspend fun start() {
+    override suspend fun beforeDrain() {
+        listener.drain()
+    }
+
+    override suspend fun run() = coroutineScope {
+        startHandlers()
+        try {
+            listener.run()
+        } finally {
+            batches.close()
+            updateQueries.close()
+            clientConnectRequests.close()
+            heartbeats.close()
+            disconnects.close()
+        }
+    }
+
+    private fun CoroutineScope.startHandlers() {
         // Main-scope coroutine: put received batches on the queue and report the outcome back.
-        scope.launch {
+        launch {
             for (pending in batches) {
                 val decoded = try {
                     IngestCodec.decodeBatch(pending.payload)
+                } catch (t: CancellationException) {
+                    throw t
                 } catch (t: Throwable) {
                     log.warn("pulse ingest rejected malformed batch: ${t.message}")
                     pending.reply.complete(PulseWireResponse(400, "invalid event batch", false))
@@ -101,6 +107,8 @@ class PulseIngestServer(
                         log.warn("pulse ingest rejected: ${rejected.detail}")
                     }
                     PulseWireResponse(code = 0, data = true)
+                } catch (t: CancellationException) {
+                    throw t
                 } catch (t: Throwable) {
                     log.warn("pulse ingest enqueue failed: ${t.message}")
                     PulseWireResponse(code = 503, msg = "event queue unavailable", data = false)
@@ -110,7 +118,7 @@ class PulseIngestServer(
         }
         // CLIENT_CONNECT is the first request on a connection. Database-backed App/package policy
         // stays on the main scope; the reactor receives only the immutable accepted identity.
-        scope.launch {
+        launch {
             for (query in clientConnectRequests) {
                 val decision = try {
                     val request = IngestCodec.decodeClientConnect(query.payload)
@@ -143,6 +151,8 @@ class PulseIngestServer(
                             connectedClient,
                         )
                     }
+                } catch (t: CancellationException) {
+                    throw t
                 } catch (t: Throwable) {
                     ClientConnectDecision(
                         IngestCodec.encodeClientConnectResponse(
@@ -153,7 +163,7 @@ class PulseIngestServer(
                 query.reply.complete(decision)
             }
         }
-        scope.launch {
+        launch {
             for (query in heartbeats) {
                 val response = try {
                     val heartbeat = IngestCodec.decodeHeartbeat(query.payload)
@@ -172,6 +182,8 @@ class PulseIngestServer(
                     )
                 } catch (t: IllegalArgumentException) {
                     PulseWireResponse(code = 403, msg = t.message)
+                } catch (t: CancellationException) {
+                    throw t
                 } catch (t: Throwable) {
                     log.warn("pulse heartbeat failed: ${t.message}")
                     PulseWireResponse(code = 503, msg = "heartbeat service unavailable")
@@ -179,14 +191,19 @@ class PulseIngestServer(
                 query.reply.complete(IngestCodec.encodeHeartbeatResponse(response))
             }
         }
-        scope.launch {
+        launch {
             for (connectionId in disconnects) {
-                runCatching { connections.disconnected(connectionId, nowMs()) }
-                    .onFailure { log.warn("pulse disconnect tracking failed: ${it.message}") }
+                try {
+                    connections.disconnected(connectionId, nowMs())
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    log.warn("pulse disconnect tracking failed: ${t.message}")
+                }
             }
         }
         // Main-scope coroutine: answer update checks, which need the database.
-        scope.launch {
+        launch {
             for (query in updateQueries) {
                 val answer = try {
                     val req = IngestCodec.json.decodeFromString(UpdateCheckRequest.serializer(), query.payload.decodeToString())
@@ -196,6 +213,8 @@ class PulseIngestServer(
                         val result = apps.checkUpdate(req.platform, req.appKey, req.packageName, req.buildNumber)
                         PulseWireResponse(code = 0, data = result)
                     }
+                } catch (t: CancellationException) {
+                    throw t
                 } catch (t: Throwable) {
                     log.warn("pulse update check failed: ${t.message}")
                     // The client treats any non-zero response as "no update", so startup remains
@@ -205,119 +224,75 @@ class PulseIngestServer(
                 query.reply.complete(IngestCodec.encodeUpdateResponse(answer))
             }
         }
-        // Reactor worker: msgtrans server. onRequest hands the payload to the channel and acks.
-        val w = Worker.start(name = "pulse-msgtrans")
-        worker = w
-        val ch = batches; val uq = updateQueries; val rq = clientConnectRequests
-        val hb = heartbeats; val dc = disconnects; val h = host; val p = port
-        w.execute(TransferMode.SAFE, { Bind(ch, uq, rq, hb, dc, h, p) }) { binding ->
-            val channel = binding.batches
-            val queries = binding.updateQueries
-            val connectRequests = binding.clientConnectRequests
-            val heartbeatRequests = binding.heartbeats
-            val disconnectRequests = binding.disconnects
-            val bindHost = binding.host
-            val bindPort = binding.port
-            neton.io.net.runReactor {
-                val server = Transport.bind(
-                    this,
-                    bindHost,
-                    bindPort,
-                    ConnectionConfig(requiredFirstRequestBizType = PulseBizType.CLIENT_CONNECT),
-                ) { conn ->
-                    var connectedClient: ConnectedClient? = null
-                    conn.onClose {
-                        connectedClient?.connectionId?.let { disconnectRequests.trySend(it) }
-                    }
-                    conn.onRequest { payload, bizType ->
-                        when (bizType) {
-                            PulseBizType.CLIENT_CONNECT -> {
-                                if (connectedClient != null) return@onRequest IngestCodec.encodeClientConnectResponse(
-                                    PulseWireResponse(code = 409, msg = "CLIENT_CONNECT already completed"),
-                                )
-                                val reply = CompletableDeferred<ClientConnectDecision>()
-                                if (connectRequests.trySend(ClientConnectQuery(payload, reply)).isFailure) {
-                                    IngestCodec.encodeClientConnectResponse(
-                                        PulseWireResponse(code = 429, msg = "CLIENT_CONNECT service overloaded"),
-                                    )
-                                } else {
-                                    val decision = reply.await()
-                                    decision.connectedClient?.let { connectedClient = it }
-                                    decision.payload
-                                }
-                            }
-                            PulseBizType.CLIENT_HEARTBEAT -> {
-                                val auth = connectedClient ?: return@onRequest IngestCodec.encodeEmptyResponse(
-                                    PulseWireResponse(code = 401, msg = "CLIENT_CONNECT is required before this request"),
-                                )
-                                val reply = CompletableDeferred<ByteArray>()
-                                if (heartbeatRequests.trySend(HeartbeatQuery(payload, auth, reply)).isSuccess) reply.await()
-                                else IngestCodec.encodeHeartbeatResponse(
-                                    PulseWireResponse(code = 429, msg = "heartbeat service overloaded"),
-                                )
-                            }
-                            PulseBizType.CLIENT_APP_UPDATE_CHECK -> {
-                                val auth = connectedClient ?: return@onRequest IngestCodec.encodeEmptyResponse(
-                                    PulseWireResponse(code = 401, msg = "CLIENT_CONNECT is required before this request"),
-                                )
-                                val reply = CompletableDeferred<ByteArray>()
-                                if (queries.trySend(UpdateQuery(payload, auth, reply)).isSuccess) reply.await()
-                                else IngestCodec.encodeUpdateResponse(
-                                    PulseWireResponse(code = 429, msg = "update service overloaded"),
-                                )
-                            }
-                            PulseBizType.CLIENT_EVENT_BATCH_UPLOAD -> {
-                                val auth = connectedClient ?: return@onRequest IngestCodec.encodeEmptyResponse(
-                                    PulseWireResponse(code = 401, msg = "CLIENT_CONNECT is required before this request"),
-                                )
-                                // Acknowledge only once the batch is on the queue. Throwing here
-                                // fails the client's request, which is exactly what makes it keep
-                                // the batch and send it again — an ack has to mean "durable".
-                                val reply = CompletableDeferred<PulseWireResponse<Boolean>>()
-                                val handed = channel.trySend(PendingBatch(payload, auth, reply)).isSuccess
-                                val response = if (handed) reply.await() else
-                                    PulseWireResponse(code = 429, msg = "ingest overloaded", data = false)
-                                IngestCodec.encodeUploadResponse(response)
-                            }
-                            PulseBizType.CLIENT_CRASH_BATCH_UPLOAD,
-                            PulseBizType.CLIENT_CONFIG_PULL,
-                            PulseBizType.BIDIRECTIONAL_CONTROL_RPC,
-                            -> IngestCodec.encodeEmptyResponse(
-                                PulseWireResponse(code = 501, msg = "pulse biz_type=$bizType is allocated but not implemented"),
-                            )
-                            else -> IngestCodec.encodeEmptyResponse(
-                                PulseWireResponse(code = 404, msg = "unsupported pulse biz_type=$bizType"),
-                            )
-                        }
+    }
+
+    private fun configureConnection(conn: Connection) {
+        var connectedClient: ConnectedClient? = null
+        conn.onClose {
+            connectedClient?.connectionId?.let { disconnects.trySend(it) }
+        }
+        conn.onRequest { payload, bizType ->
+            when (bizType) {
+                PulseBizType.CLIENT_CONNECT -> {
+                    if (connectedClient != null) return@onRequest IngestCodec.encodeClientConnectResponse(
+                        PulseWireResponse(code = 409, msg = "CLIENT_CONNECT already completed"),
+                    )
+                    val reply = CompletableDeferred<ClientConnectDecision>()
+                    if (clientConnectRequests.trySend(ClientConnectQuery(payload, reply)).isFailure) {
+                        IngestCodec.encodeClientConnectResponse(
+                            PulseWireResponse(code = 429, msg = "CLIENT_CONNECT service overloaded"),
+                        )
+                    } else {
+                        val decision = reply.await()
+                        decision.connectedClient?.let { connectedClient = it }
+                        decision.payload
                     }
                 }
-                server.acceptLoop()
+                PulseBizType.CLIENT_HEARTBEAT -> {
+                    val auth = connectedClient ?: return@onRequest IngestCodec.encodeEmptyResponse(
+                        PulseWireResponse(code = 401, msg = "CLIENT_CONNECT is required before this request"),
+                    )
+                    val reply = CompletableDeferred<ByteArray>()
+                    if (heartbeats.trySend(HeartbeatQuery(payload, auth, reply)).isSuccess) reply.await()
+                    else IngestCodec.encodeHeartbeatResponse(
+                        PulseWireResponse(code = 429, msg = "heartbeat service overloaded"),
+                    )
+                }
+                PulseBizType.CLIENT_APP_UPDATE_CHECK -> {
+                    val auth = connectedClient ?: return@onRequest IngestCodec.encodeEmptyResponse(
+                        PulseWireResponse(code = 401, msg = "CLIENT_CONNECT is required before this request"),
+                    )
+                    val reply = CompletableDeferred<ByteArray>()
+                    if (updateQueries.trySend(UpdateQuery(payload, auth, reply)).isSuccess) reply.await()
+                    else IngestCodec.encodeUpdateResponse(
+                        PulseWireResponse(code = 429, msg = "update service overloaded"),
+                    )
+                }
+                PulseBizType.CLIENT_EVENT_BATCH_UPLOAD -> {
+                    val auth = connectedClient ?: return@onRequest IngestCodec.encodeEmptyResponse(
+                        PulseWireResponse(code = 401, msg = "CLIENT_CONNECT is required before this request"),
+                    )
+                    // Acknowledge only once the batch is on the queue. Throwing here
+                    // fails the client's request, which is exactly what makes it keep
+                    // the batch and send it again — an ack has to mean "durable".
+                    val reply = CompletableDeferred<PulseWireResponse<Boolean>>()
+                    val handed = batches.trySend(PendingBatch(payload, auth, reply)).isSuccess
+                    val response = if (handed) reply.await() else
+                        PulseWireResponse(code = 429, msg = "ingest overloaded", data = false)
+                    IngestCodec.encodeUploadResponse(response)
+                }
+                PulseBizType.CLIENT_CRASH_BATCH_UPLOAD,
+                PulseBizType.CLIENT_CONFIG_PULL,
+                PulseBizType.BIDIRECTIONAL_CONTROL_RPC,
+                -> IngestCodec.encodeEmptyResponse(
+                    PulseWireResponse(code = 501, msg = "pulse biz_type=$bizType is allocated but not implemented"),
+                )
+                else -> IngestCodec.encodeEmptyResponse(
+                    PulseWireResponse(code = 404, msg = "unsupported pulse biz_type=$bizType"),
+                )
             }
         }
-        log.info("pulse msgtrans ingest listening on $host:$port (queue=${PulseQueue.WORK})")
     }
-
-    override suspend fun stop() {
-        scope.cancel()
-        batches.close()
-        updateQueries.close()
-        clientConnectRequests.close()
-        heartbeats.close()
-        disconnects.close()
-        worker?.requestTermination(processScheduledJobs = false)
-        worker = null
-        log.info("pulse msgtrans ingest stopped")
-    }
-
-    private data class Bind(
-        val batches: Channel<PendingBatch>,
-        val updateQueries: Channel<UpdateQuery>,
-        val clientConnectRequests: Channel<ClientConnectQuery>,
-        val heartbeats: Channel<HeartbeatQuery>,
-        val disconnects: Channel<String>,
-        val host: String,
-        val port: Int,
-    )
 
     /** One update check in flight: the raw request and where to put the answer. */
     private class UpdateQuery(
