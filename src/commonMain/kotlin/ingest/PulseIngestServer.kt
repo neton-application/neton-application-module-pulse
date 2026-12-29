@@ -56,20 +56,32 @@ class PulseIngestServer(
     private val heartbeats = Channel<HeartbeatQuery>(capacity = 1024)
     private val disconnects = Channel<String>(capacity = 1024)
 
+    private val drained = CompletableDeferred<Unit>()
+
     override suspend fun beforeDrain() {
         listener.drain()
+        // Neton cancels the service job as soon as the drain hooks return. Keep
+        // the database and Redis handlers alive until the reactor and its close
+        // callbacks have finished. The supervisor owns the shutdown deadline.
+        drained.await()
     }
 
-    override suspend fun run() = coroutineScope {
-        startHandlers()
+    override suspend fun run() {
         try {
-            listener.run()
+            coroutineScope {
+                startHandlers()
+                try {
+                    listener.run()
+                } finally {
+                    batches.close()
+                    updateQueries.close()
+                    clientConnectRequests.close()
+                    heartbeats.close()
+                    disconnects.close()
+                }
+            }
         } finally {
-            batches.close()
-            updateQueries.close()
-            clientConnectRequests.close()
-            heartbeats.close()
-            disconnects.close()
+            drained.complete(Unit)
         }
     }
 
