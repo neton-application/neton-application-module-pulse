@@ -16,7 +16,14 @@ import neton.redis.RedisClient
  * a batch whose write fails goes back for another attempt rather than being dropped. Duplicates
  * are therefore expected, and are absorbed by the idempotent insert on `event_id`.
  */
-class PulseQueue(private val redis: RedisClient) {
+class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
+    // Stable replica IDs own separate in-flight lists. Work and retry stay shared.
+    // Unconfigured singletons keep their existing key, including crash recovery.
+    private val processingKey = consumerId?.let {
+        require(it.matches(Regex("[a-zA-Z0-9_-]{1,64}"))) { "Invalid PULSE_CONSUMER_ID" }
+        "$PROCESSING:$it"
+    } ?: PROCESSING
+
 
     /**
      * One queued batch plus its delivery history. The payload is the raw client JSON, kept verbatim
@@ -42,13 +49,13 @@ class PulseQueue(private val redis: RedisClient) {
 
     /** Take the next batch, preferring retries so a failing batch cannot be starved by new traffic. */
     suspend fun dequeue(): Envelope? {
-        val raw = redis.lmove(RETRY, PROCESSING) ?: redis.lmove(WORK, PROCESSING) ?: return null
+        val raw = redis.lmove(RETRY, processingKey) ?: redis.lmove(WORK, processingKey) ?: return null
         return decode(raw)
     }
 
     /** Counted per batch; per-event totals are a database question, not a queue one. */
     suspend fun onPersisted(envelope: Envelope) {
-        check(redis.lrem(PROCESSING, 1, envelope.receipt) == 1L) { "Missing Pulse processing receipt" }
+        check(redis.lrem(processingKey, 1, envelope.receipt) == 1L) { "Missing Pulse processing receipt" }
         redis.incr(COUNTER_CONSUMED)
     }
 
@@ -69,7 +76,7 @@ class PulseQueue(private val redis: RedisClient) {
         }
         // Push first, then remove the claim. A crash between these operations can duplicate work,
         // which event-id idempotency absorbs; reversing them could permanently lose it.
-        redis.lrem(PROCESSING, 1, envelope.receipt)
+        redis.lrem(processingKey, 1, envelope.receipt)
     }
 
     /**
@@ -87,11 +94,14 @@ class PulseQueue(private val redis: RedisClient) {
     suspend fun replayDeadLetters(limit: Int = 1000): Int {
         var moved = 0
         while (moved < limit) {
-            val raw = redis.lpop(DEAD) ?: break
-            // Attempts reset: an operator replaying these has presumably fixed the cause, and
-            // carrying the old count would send them straight back to the dead letter list.
-            val envelope = decode(raw)?.copy(attempts = 0, lastError = null) ?: continue
-            redis.rpush(RETRY, json.encodeToString(Envelope.serializer(), envelope))
+            val raw = redis.lrange(DEAD, 0, 0).firstOrNull() ?: break
+            val envelope = checkNotNull(decode(raw)).copy(attempts = 0, lastError = null)
+            val replacement = json.encodeToString(Envelope.serializer(), envelope)
+            // A concurrent replay or purge may have moved the head. Stop on
+            // contention rather than popping a different operator's batch.
+            val result = redis.evalToLong(REPLAY_HEAD, listOf(DEAD, RETRY), listOf(raw, replacement))
+            if (result == 0L) break
+            check(result == 1L) { "Unconfirmed Pulse dead-letter replay" }
             moved++
         }
         return moved
@@ -106,7 +116,7 @@ class PulseQueue(private val redis: RedisClient) {
     /** Return claims left by the previous process to the retry queue, preserving FIFO order. */
     suspend fun recoverProcessing(): Int {
         var recovered = 0
-        while (redis.lmove(PROCESSING, RETRY) != null) recovered++
+        while (redis.lmove(processingKey, RETRY) != null) recovered++
         return recovered
     }
 
@@ -119,7 +129,7 @@ class PulseQueue(private val redis: RedisClient) {
         // count of a runaway queue is not worth the memory to materialise it.
         work = redis.lrange(WORK, 0, DEPTH_PROBE - 1).size,
         retry = redis.lrange(RETRY, 0, DEPTH_PROBE - 1).size,
-        processing = redis.lrange(PROCESSING, 0, DEPTH_PROBE - 1).size,
+        processing = redis.lrange(processingKey, 0, DEPTH_PROBE - 1).size,
         dead = redis.lrange(DEAD, 0, DEPTH_PROBE - 1).size,
         truncatedAt = DEPTH_PROBE,
     )
@@ -161,6 +171,15 @@ class PulseQueue(private val redis: RedisClient) {
     )
 
     companion object {
+        // Redis scripts do not roll back prior commands on error. Append first
+        // so a failed write cannot erase the only durable copy.
+        private const val REPLAY_HEAD = """
+            if redis.call('LINDEX', KEYS[1], 0) ~= ARGV[1] then return 0 end
+            redis.call('RPUSH', KEYS[2], ARGV[2])
+            redis.call('LPOP', KEYS[1])
+            return 1
+        """
+
         /** Batches waiting for a first attempt. */
         const val WORK = "pulse:ingest:q"
         /** Batches whose write failed and that are due another attempt. */

@@ -72,6 +72,12 @@ class FakeRedis : RedisClient {
     override suspend fun dbSize(): Long = unsupported("dbSize")
     override suspend fun setIfAbsent(key: String, value: String, pxMillis: Long): Boolean = unsupported("setIfAbsent")
     override suspend fun scriptLoad(script: String): String = unsupported("scriptLoad")
-    override suspend fun evalToLong(script: String, keys: List<String>, args: List<String>): Long? = unsupported("evalToLong")
+    override suspend fun evalToLong(script: String, keys: List<String>, args: List<String>): Long? {
+        require(keys == listOf(PulseQueue.DEAD, PulseQueue.RETRY) && args.size == 2)
+        if (list(keys.first()).firstOrNull() != args.first()) return 0L
+        rpush(keys.last(), args.last())
+        lpop(keys.first())
+        return 1L
+    }
     override suspend fun evalshaToLong(sha: String, keys: List<String>, args: List<String>): Long? = unsupported("evalshaToLong")
 }

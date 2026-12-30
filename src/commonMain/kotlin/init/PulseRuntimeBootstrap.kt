@@ -1,6 +1,9 @@
 package init
 
 import consume.PulseConsumer
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.toKString
+import platform.posix.getenv
 import logic.PulseAuditLogic
 import logic.PulseAlertLogic
 import logic.PulseCrashLogic
@@ -12,6 +15,7 @@ import queue.PulseQueue
 
 /** Bind the shared queue before Neton constructs the ingest service. */
 object PulseRuntimeBootstrap {
+    @OptIn(ExperimentalForeignApi::class)
     fun initialize(ctx: NetonContext) {
         val loggerFactory = ctx.get(LoggerFactory::class)
         val redis = ctx.get(RedisClient::class)
@@ -26,7 +30,7 @@ object PulseRuntimeBootstrap {
 
         // One queue instance shared by both ends, and bound into the context so the admin
         // controller can report on and operate the very same lists the pipeline uses.
-        val queue = PulseQueue(redis)
+        val queue = PulseQueue(redis, getenv("PULSE_CONSUMER_ID")?.toKString())
         ctx.bind(PulseQueue::class, queue)
 
         val consumer = PulseConsumer(queue, ingestLogic, auditLogic, crashLogic, loggerFactory.get("pulse.consumer"))

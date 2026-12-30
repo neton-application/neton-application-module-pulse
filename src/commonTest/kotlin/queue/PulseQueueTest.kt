@@ -23,6 +23,25 @@ class PulseQueueTest {
         assertEquals(1L, q.counters().consumed)
     }
 
+    @Test
+    fun recoveryCannotStealAnotherReplicasClaim() = runTest {
+        val redis = FakeRedis()
+        val a = PulseQueue(redis, "worker-0")
+        val b = PulseQueue(redis, "worker-1")
+        assertFailsWith<IllegalArgumentException> { PulseQueue(redis, "bad:key") }
+        a.enqueue("one", 1)
+        a.enqueue("two", 2)
+        val first = checkNotNull(a.dequeue())
+        assertEquals(0, b.recoverProcessing())
+        assertEquals("two", b.dequeue()?.payload)
+        val replacement = PulseQueue(redis, "worker-1")
+        assertEquals(1, replacement.recoverProcessing())
+        replacement.onPersisted(checkNotNull(replacement.dequeue()))
+        assertEquals(1, a.depth().processing)
+        a.onPersisted(first)
+        assertEquals(2L, b.counters().consumed)
+    }
+
     private fun queue() = FakeRedis().let { it to PulseQueue(it) }
 
     @Test
@@ -172,6 +191,23 @@ class PulseQueueTest {
         val got = q.dequeue()
         assertEquals("""{"events":[{"id":"e1"}]}""", got?.payload)
         assertEquals(0, got?.attempts)
+    }
+
+    @Test
+    fun staleReplayCannotPopTheFollowingBatch() = runTest {
+        val (redis, q) = queue()
+        for (payload in listOf("first", "second")) {
+            q.onFailed(PulseQueue.Envelope(payload, attempts = 4), "x", maxAttempts = 5)
+        }
+        val concurrent = object : neton.redis.RedisClient by redis {
+            override suspend fun evalToLong(script: String, keys: List<String>, args: List<String>): Long? {
+                assertEquals(1, q.replayDeadLetters(1))
+                return redis.evalToLong(script, keys, args)
+            }
+        }
+        assertEquals(0, PulseQueue(concurrent).replayDeadLetters(1))
+        assertEquals("first", q.dequeue()?.payload)
+        assertEquals("second", q.peekDeadLetters().single().payload)
     }
 
     @Test

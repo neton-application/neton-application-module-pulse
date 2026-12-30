@@ -28,9 +28,9 @@ import queue.PulseQueue
  * attempt, and after [maxAttempts] lands in the dead letter list where an operator can see it and
  * replay it. Retries are safe because the insert is idempotent on event_id.
  *
- * The current PROCESSING recovery contract assumes one active consumer instance. Before running
- * multiple server nodes, replace startup-wide recovery with per-consumer leases (or Redis Streams)
- * so one live node cannot reclaim another live node's in-flight batch.
+ * Each concurrent consumer needs a distinct stable PULSE_CONSUMER_ID. Restart
+ * with the same ID only after the previous owner has stopped. A replacement
+ * then reclaims its own list without disturbing other active replicas.
  */
 class PulseConsumer(
     private val queue: PulseQueue,
