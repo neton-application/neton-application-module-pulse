@@ -16,7 +16,8 @@ import neton.core.component.NetonLifecycle
 import neton.logging.Logger
 import queue.PulseQueue
 import kotlin.time.TimeSource
-import model.PulseEvent
+import neton.database.api.DbContext
+import table.PulseEventTable
 
 /**
  * Drains the ingest queue into the database.
@@ -35,6 +36,7 @@ import model.PulseEvent
  * then reclaims its own list without disturbing other active replicas.
  */
 class PulseConsumer(
+    private val db: DbContext,
     private val queue: PulseQueue,
     private val ingest: PulseIngestLogic,
     private val audit: PulseAuditLogic,
@@ -50,6 +52,19 @@ class PulseConsumer(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override suspend fun start() {
+        // Independent of Redis recovery and consumer slot ownership.
+        scope.launch {
+            while (isActive) {
+                try {
+                    if (!projectNext()) delay(idleDelayMs)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (failure: Exception) {
+                    log.warn("pulse projection retry: ${failure::class.simpleName}")
+                    delay(1_000)
+                }
+            }
+        }
         scope.launch {
             // A Redis failure may occur after LMOVE but before reading its reply,
             // or after the DB commit and before LREM. Reclaim before resuming.
@@ -114,7 +129,6 @@ class PulseConsumer(
             val ack = start.elapsedNow().inWholeMicroseconds - persisted
             println("pulse-drain batches=${group.size} rows=${rows.size} claimUs=$claimUs persistUs=$persisted ackUs=$ack")
         }
-        for (batch in batches) afterCommit(batch)
         return true
     }
 
@@ -141,22 +155,48 @@ class PulseConsumer(
         // Redis acknowledgement errors are not database failures and must not
         // exhaust a valid batch's retry budget.
         queue.onPersisted(envelope)
-        afterCommit(rows)
     }
 
-    private suspend fun afterCommit(rows: List<PulseEvent>) {
-        val now = nowMs()
-        try {
-            audit.evaluate(rows, now)
+    // Both projections update shared counters using read/modify/write. Serialize
+    // them across replicas until those updates can run independently per key.
+    private suspend fun projectNext(): Boolean {
+        var selected: Long? = null
+        var attempt = 0
+        return try {
+            db.transaction {
+                val task = fetchAll(
+                    """SELECT event_row_id, attempts FROM pulse_event_work
+                       WHERE due_ms <= :now ORDER BY due_ms, event_row_id LIMIT 1 FOR UPDATE SKIP LOCKED""",
+                    mapOf("now" to nowMs()),
+                ).singleOrNull() ?: return@transaction false
+                if (fetchAll(
+                        "SELECT 1 AS locked WHERE pg_try_advisory_xact_lock(1823457, 73901)",
+                        emptyMap(),
+                    ).isEmpty()
+                ) return@transaction false
+                val id = task.long("event_row_id")
+                selected = id
+                attempt = task.long("attempts").toInt()
+                val event = checkNotNull(PulseEventTable.get(id))
+                val time = event.createdAt ?: nowMs()
+                if (event.kind == "Runtime") audit.evaluate(listOf(event), time)
+                else crashes.aggregate(listOf(event), time)
+                check(execute("DELETE FROM pulse_event_work WHERE event_row_id=:id", mapOf("id" to id)) == 1L)
+                true
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
         } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
-            log.warn("pulse audit evaluation failed: ${failure.message}")
-        }
-        try {
-            crashes.aggregate(rows, now)
-        } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
-            log.warn("pulse crash aggregation failed: ${failure.message}")
+            val id = selected ?: throw failure
+            // The transaction rolled back. A peer may already have retried this row.
+            val backoff = (1_000L shl attempt.coerceIn(0, 9)).coerceAtMost(300_000L)
+            db.execute(
+                """UPDATE pulse_event_work SET attempts=attempts+1, due_ms=:due
+                   WHERE event_row_id=:id AND attempts=:attempt""",
+                mapOf("due" to nowMs() + backoff, "id" to id, "attempt" to attempt),
+            )
+            log.warn("pulse projection deferred row=$id attempt=$attempt cause=${failure::class.simpleName}")
+            true
         }
     }
 

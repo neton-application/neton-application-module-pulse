@@ -55,10 +55,19 @@ class PulseIngestLogic(
                 ":package_name_$i, :created_at_$i)"
         }.joinToString(", ")
 
-        val written = db.execute(
-            "INSERT INTO pulse_events ($columns) VALUES $values ON CONFLICT (event_id) DO NOTHING",
+        // Duplicate deliveries must not create a second aggregation, even after
+        // the original task has been removed. Only newly inserted IDs are eligible.
+        val written = db.fetchAll(
+            """WITH inserted AS (
+                   INSERT INTO pulse_events ($columns) VALUES $values
+                   ON CONFLICT (event_id) DO NOTHING RETURNING id, kind
+               ), scheduled AS (
+                   INSERT INTO pulse_event_work (event_row_id)
+                   SELECT id FROM inserted WHERE kind IN ('Runtime', 'Crash', 'Error')
+               )
+               SELECT count(*) AS written FROM inserted""",
             params,
-        ).toInt()
+        ).single().long("written").toInt()
 
         if (written < rows.size) {
             // Expected whenever a batch is replayed; worth a line because a persistently high

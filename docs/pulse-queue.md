@@ -4,7 +4,19 @@
 
 For policy-accepted batches both transports commit event rows in PostgreSQL before enqueueing Redis work. Only then may the client discard the batch. A failed enqueue can leave committed events behind. Keep the original event IDs on retry. The unique index absorbs repeated inserts. PostgreSQL must be available during upload and its own durability settings govern event survival.
 
-The envelope flag `eventsCommitted` skips a second insert. Legacy envelopes and policy dead letters default to false. Drain older producers before claiming this guarantee for all traffic. Redis still carries alert and crash work. A stale replica can lose that work even when the event rows survive. Policy rejections retain their separate dead-letter semantics.
+## Durable audit and crash work
+
+Apply V003 before deploying the new producers. Drain previous producers and their Redis processing lists first. Previously committed rows have no reliable processing marker and are deliberately not backfilled. The envelope flag `eventsCommitted` skips a second event insert. Legacy envelopes and policy dead letters default to false.
+
+The event insert creates one PostgreSQL work row for each newly accepted Runtime, Crash or Error event. Duplicate IDs create no work. Audit rules and crash aggregation run in a separate coroutine even during Redis outages. Updating aggregates and deleting the work row share a transaction. A killed process releases its locks and leaves the task available. A failed transaction schedules another attempt with a delay from one second up to five minutes. Retries have no fixed limit. This covers database projections only. External notification delivery needs its own delivery guarantees.
+
+Two consumers can poll the same database. A transaction-scoped advisory lock serializes read-modify-write operations on shared aggregates. Monitor the backlog before increasing input rates. The foreign key keeps unprocessed source events from being removed. Investigate repeatedly failing tasks before retention or deletion, and do not drop pending rows to clear an alarm.
+
+```sql
+SELECT count(*) AS pending, count(*) FILTER (WHERE attempts > 0) AS retried,
+       max(attempts) AS max_attempts, min(e.created_at) AS oldest_input_ms
+FROM pulse_event_work w JOIN pulse_events e ON e.id = w.event_row_id;
+```
 
 ## Deploying replicas
 
@@ -38,3 +50,7 @@ The registration worker rejects entries queued for ten seconds or more with 503.
 Registration uses a PostgreSQL transaction-scoped advisory lock keyed by project and device. Keep READ COMMITTED isolation so that the statement after lock acquisition sees the previous commit. A hash collision can serialize unrelated registrations. Use the same primary for registration and the immediate post-publication read.
 
 Online publication needs Redis EVAL, SET with expiry, EXISTS and DEL on both `pulse:online:*` and `pulse:replaced:*` under the configured prefix. Replacement markers expire after 150 seconds and are excluded from the online scan. Check permissions before rollout. A heartbeat finding a closed registration cannot refresh its key. The database commit and cache update are separate operations. If an instance exits between them, cache visibility may lag until a heartbeat, reconnect or expiry. Do not treat online status as an authorization decision.
+
+### Local regression
+
+Start two test replicas on a disposable loopback database, seed the three apps from PulseKit tools/ingest/seed.sql and create an enabled global rule matching ProbeModule. With no other event producers, set PGHOST=127.0.0.1 and PGDATABASE to the test database. Run `python3 tools/check-event-work.py 39320 39327` with the two HTTP ports. The probe leaves synthetic rows in that database. It sends Runtime, Crash, Error and Analytics events, waits for the task table to drain, then resubmits the same IDs and checks both event and aggregate counts. Keep the total number of HTTP requests below the configured rate limit.
