@@ -9,7 +9,6 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import neton.database.api.DbContext
 import neton.redis.RedisClient
-import kotlin.time.Duration.Companion.seconds
 
 @Serializable
 data class PulseOnlineConnection(
@@ -49,34 +48,42 @@ class PulseConnectionLogic(
         // A process restart cannot always run every socket close callback. Once the same stable
         // device authenticates a replacement connection, close any unfinished history row so
         // PostgreSQL never claims that two sessions from that device are still open forever.
-        val replaced = db.fetchAll(
-            """UPDATE pulse_client_connections
-               SET disconnected_at=:now, disconnect_reason='replaced_by_reconnect'
-               WHERE project_id=:project_id AND device_id=:device_id
-                 AND connection_id<>:connection_id AND disconnected_at IS NULL RETURNING connection_id""",
-            mapOf(
-                "now" to nowMs,
-                "project_id" to online.projectId,
-                "device_id" to online.deviceId,
-                "connection_id" to connectionId,
-            ),
-        )
-        db.execute(
-            """
-            INSERT INTO pulse_client_connections
-              (connection_id, project_id, device_id, installation_id, platform, device_type,
-               package_name, app_version, build_number, sdk_version, capabilities,
-               connected_at, last_heartbeat_at)
-            VALUES
-              (:connection_id, :project_id, :device_id, :installation_id, :platform, :device_type,
-               :package_name, :app_version, :build_number, :sdk_version, :capabilities,
-               :connected_at, :last_heartbeat_at)
-            ON CONFLICT (connection_id) DO NOTHING
-            """.trimIndent(),
-            online.params(),
-        )
-        putOnline(online)
-        for (row in replaced) redis.delete(key(row.string("connection_id")))
+        // Serialize registrations for one project/device across replicas. The
+        // UPDATE must take its snapshot after the previous transaction commits.
+        val replaced = db.transaction {
+            fetchAll(
+                "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(:slot, 0))",
+                mapOf("slot" to "${online.projectId.length}:${online.projectId}${online.deviceId}"),
+            )
+            val previous = fetchAll(
+                """UPDATE pulse_client_connections
+                   SET disconnected_at=:now, disconnect_reason='replaced_by_reconnect'
+                   WHERE project_id=:project_id AND device_id=:device_id
+                     AND connection_id<>:connection_id AND disconnected_at IS NULL RETURNING connection_id""",
+                mapOf(
+                    "now" to nowMs,
+                    "project_id" to online.projectId,
+                    "device_id" to online.deviceId,
+                    "connection_id" to connectionId,
+                ),
+            )
+            execute(
+                """
+                INSERT INTO pulse_client_connections
+                  (connection_id, project_id, device_id, installation_id, platform, device_type,
+                   package_name, app_version, build_number, sdk_version, capabilities,
+                   connected_at, last_heartbeat_at)
+                VALUES
+                  (:connection_id, :project_id, :device_id, :installation_id, :platform, :device_type,
+                   :package_name, :app_version, :build_number, :sdk_version, :capabilities,
+                   :connected_at, :last_heartbeat_at)
+                ON CONFLICT (connection_id) DO NOTHING
+                """.trimIndent(),
+                online.params(),
+            )
+            previous
+        }
+        putOnline(online, replaced.map { it.string("connection_id") })
     }
 
     suspend fun heartbeat(
@@ -161,8 +168,30 @@ class PulseConnectionLogic(
         )
     }
 
-    private suspend fun putOnline(value: PulseOnlineConnection) {
-        redis.set(key(value.connectionId), json.encodeToString(PulseOnlineConnection.serializer(), value), ONLINE_TTL_SECONDS.seconds)
+    private suspend fun putOnline(value: PulseOnlineConnection, replaced: List<String> = emptyList()) {
+        val cacheKey = key(value.connectionId)
+        val keys = buildList {
+            for (id in listOf(value.connectionId) + replaced) {
+                add(key(id))
+                add("pulse:replaced:$id")
+            }
+        }
+        val published = redis.evalToLong(
+            PUBLISH_ONLINE, keys,
+            listOf(json.encodeToString(PulseOnlineConnection.serializer(), value), ONLINE_TTL_SECONDS.toString()),
+        )
+        checkNotNull(published) { "Unconfirmed Pulse online state" }
+        require(published == 1L) { "Pulse connection closed or replaced" }
+        // Replacement or close can delete this key between the SQL write and
+        // Redis SET. Check after publishing, touching only this socket's key.
+        val active = db.fetchAll(
+            "SELECT connection_id FROM pulse_client_connections WHERE connection_id=:id AND disconnected_at IS NULL",
+            mapOf("id" to value.connectionId),
+        )
+        if (active.isEmpty()) {
+            redis.delete(cacheKey)
+            throw IllegalArgumentException("Pulse connection closed or replaced")
+        }
     }
 
     private fun ClientConnectRequest.toOnline(connectionId: String, nowMs: Long) = PulseOnlineConnection(
@@ -183,6 +212,18 @@ class PulseConnectionLogic(
     private fun nowMs() = kotlin.time.Clock.System.now().toEpochMilliseconds()
 
     companion object {
+        // Each pair is the public online key and a short-lived replacement
+        // marker outside the online scan. Fence late heartbeats in the same
+        // operation as publishing the successor, even on rapid A -> B -> C.
+        private const val PUBLISH_ONLINE = """
+            for i=3,#KEYS,2 do
+                redis.call('SET', KEYS[i+1], '1', 'EX', ARGV[2])
+                redis.call('DEL', KEYS[i])
+            end
+            if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+            redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+            return 1
+        """
         const val HEARTBEAT_MS = 60_000L
         const val ONLINE_TTL_SECONDS = 150
         private const val ONLINE_PREFIX = "pulse:online:"
