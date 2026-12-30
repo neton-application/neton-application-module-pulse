@@ -1,0 +1,18 @@
+# Pulse queue operations
+
+## Deploying replicas
+
+Use one shared standalone Redis database with persistence enabled and one shared PostgreSQL database. Keep the same Redis key prefix on all replicas. Multi-key operations require a single Redis key space. Redis Cluster with keys in different slots is unverified.
+
+Set `PULSE_CONSUMER_ID` to an exclusive, stable slot per replica, for example `worker-0` and `worker-1`. Use 1–64 ASCII letters, digits, underscores or hyphens. Reuse the slot when replacing a stopped worker. Never run two processes with the same slot. There is no lease or automatic takeover. Before scaling down, drain that slot or restart it with the same ID to recover its receipts.
+
+A singleton without the variable uses the original processing key. Drain that singleton and check its processing depth before switching to named slots. Each admin status reports **local** processing depth and **shared** work, retry, dead letters and counters. Sum only the local processing depths across replicas.
+
+## Redis access and recovery
+
+Allow EVAL plus the underlying Redis commands on the queue keys. In particular enqueue uses RPUSH and INCR, acknowledgement uses LREM and INCR, and replay uses LINDEX, RPUSH and LPOP. Test these with the service ACL in staging before rollout. Keep counter keys numeric. Lua isolates operations from other clients but cannot undo earlier writes if a command errors. Preserve the existing LMOVE, list and counter permissions.
+
+1. Restore storage and check both API availability and progress on the oldest queued events.
+2. Inspect dead letters and correct the persistence error or package policy. Replay does not bypass validation.
+3. With pipeline operation permission, POST to `/admin/pulse/pipeline/replay?limit=1000`. Recheck depth after each call. Concurrent operators may move fewer records than requested. An ambiguous network result requires a fresh inspection.
+4. Verify event IDs, project and package in PostgreSQL. Delivery is at least once. Unacknowledged writes may be resent. Counter totals alone cannot establish completeness, especially after rejected batches or replays.

@@ -43,8 +43,10 @@ class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
     )
 
     suspend fun enqueue(payload: String, nowMs: Long) {
-        redis.rpush(WORK, json.encodeToString(Envelope.serializer(), Envelope(payload, 0, nowMs)))
-        redis.incr(COUNTER_ENQUEUED)
+        val raw = json.encodeToString(Envelope.serializer(), Envelope(payload, 0, nowMs))
+        check(redis.evalToLong(ENQUEUE, listOf(WORK, COUNTER_ENQUEUED), listOf(raw)) == 1L) {
+            "Unconfirmed Pulse enqueue"
+        }
     }
 
     /** Take the next batch, preferring retries so a failing batch cannot be starved by new traffic. */
@@ -55,8 +57,8 @@ class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
 
     /** Counted per batch; per-event totals are a database question, not a queue one. */
     suspend fun onPersisted(envelope: Envelope) {
-        check(redis.lrem(processingKey, 1, envelope.receipt) == 1L) { "Missing Pulse processing receipt" }
-        redis.incr(COUNTER_CONSUMED)
+        val result = redis.evalToLong(ACK, listOf(processingKey, COUNTER_CONSUMED), listOf(envelope.receipt))
+        check(result == 1L) { "Missing or unconfirmed Pulse processing receipt" }
     }
 
     /**
@@ -171,6 +173,19 @@ class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
     )
 
     companion object {
+        // A node restart between the list mutation and INCR used to skew the
+        // counters. Never retry an ambiguous reply with separate commands.
+        private const val ENQUEUE = """
+            redis.call('RPUSH', KEYS[1], ARGV[1])
+            redis.call('INCR', KEYS[2])
+            return 1
+        """
+        private const val ACK = """
+            if redis.call('LREM', KEYS[1], 1, ARGV[1]) ~= 1 then return 0 end
+            redis.call('INCR', KEYS[2])
+            return 1
+        """
+
         // Redis scripts do not roll back prior commands on error. Append first
         // so a failed write cannot erase the only durable copy.
         private const val REPLAY_HEAD = """

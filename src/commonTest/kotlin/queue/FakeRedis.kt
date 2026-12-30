@@ -73,6 +73,15 @@ class FakeRedis : RedisClient {
     override suspend fun setIfAbsent(key: String, value: String, pxMillis: Long): Boolean = unsupported("setIfAbsent")
     override suspend fun scriptLoad(script: String): String = unsupported("scriptLoad")
     override suspend fun evalToLong(script: String, keys: List<String>, args: List<String>): Long? {
+        if (args.size == 1) {
+            when (keys.last()) {
+                "pulse:ingest:stat:enqueued" -> rpush(keys.first(), args.single())
+                "pulse:ingest:stat:consumed" -> if (lrem(keys.first(), 1, args.single()) != 1L) return 0L
+                else -> error("Unexpected counter")
+            }
+            incr(keys.last())
+            return 1L
+        }
         require(keys == listOf(PulseQueue.DEAD, PulseQueue.RETRY) && args.size == 2)
         if (list(keys.first()).firstOrNull() != args.first()) return 0L
         rpush(keys.last(), args.last())

@@ -14,6 +14,24 @@ import kotlin.test.assertTrue
 class PulseQueueTest {
 
     @Test
+    fun lostScriptReplyDoesNotTriggerASecondMutation() = runTest {
+        val (redis, q) = queue()
+        val disconnected = PulseQueue(object : neton.redis.RedisClient by redis {
+            override suspend fun evalToLong(script: String, keys: List<String>, args: List<String>): Long? {
+                redis.evalToLong(script, keys, args)
+                return null
+            }
+        })
+        assertFailsWith<IllegalStateException> { disconnected.enqueue("event", 1) }
+        val receipt = checkNotNull(q.dequeue())
+        assertNull(q.dequeue())
+        assertFailsWith<IllegalStateException> { disconnected.onPersisted(receipt) }
+        assertEquals(0, q.recoverProcessing())
+        assertEquals(1, q.counters().enqueued)
+        assertEquals(1, q.counters().consumed)
+    }
+
+    @Test
     fun duplicateAcknowledgementDoesNotAdvanceCounters() = runTest {
         val (_, q) = queue()
         q.enqueue("batch", nowMs = 1)
