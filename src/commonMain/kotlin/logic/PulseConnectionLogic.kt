@@ -43,6 +43,15 @@ class PulseConnectionLogic(
     private val db: DbContext,
     private val redis: RedisClient,
 ) {
+    // Redis can lose a key during promotion. Expire only by durable heartbeat,
+    // with ten missed intervals of grace and no waits on in-flight row updates.
+    internal suspend fun expireHistory(nowMs: Long) {
+        db.transaction {
+            execute("SET LOCAL lock_timeout = '500ms'", emptyMap())
+            execute(EXPIRE_HISTORY, mapOf("cutoff" to nowMs - 10 * HEARTBEAT_MS, "now" to nowMs))
+        }
+    }
+
     suspend fun connected(request: ClientConnectRequest, connectionId: String, nowMs: Long) {
         val online = request.toOnline(connectionId, nowMs)
         // A process restart cannot always run every socket close callback. Once the same stable
@@ -101,6 +110,14 @@ class PulseConnectionLogic(
                WHERE connection_id=:id AND disconnected_at IS NULL RETURNING connected_at""",
             mapOf("now" to nowMs, "id" to connected.connectionId),
         ).singleOrNull()
+        if (active == null) {
+            val expired = db.fetchAll(
+                """SELECT 1 AS expired FROM pulse_client_connections
+                   WHERE connection_id=:id AND disconnect_reason='heartbeat_expired'""",
+                mapOf("id" to connected.connectionId),
+            )
+            if (expired.isNotEmpty()) throw ExpiredHeartbeat()
+        }
         requireNotNull(active) { "Pulse connection closed or replaced" }
         putOnline(connected.request.toOnline(connected.connectionId, nowMs).copy(
             connectedAt = active.long("connected_at"),
@@ -133,7 +150,18 @@ class PulseConnectionLogic(
         // expires when a process dies before the close callback is drained. This screen answers
         // "how many devices are online", so keep only the newest live connection per stable
         // device instead of briefly counting both sockets.
-        return result
+        // A lagging replica can resurrect a replaced key without its tombstone.
+        // Filter before deduplication, even if only the old key survived.
+        val active = mutableSetOf<String>()
+        for (batch in result.map { it.connectionId }.distinct().chunked(128)) {
+            val params = batch.indices.associate { "cid$it" to batch[it] }
+            val ids = params.keys.joinToString(",") { ":$it" }
+            db.fetchAll(
+                "SELECT connection_id FROM pulse_client_connections WHERE disconnected_at IS NULL AND connection_id IN ($ids)",
+                params,
+            ).forEach { active.add(it.string("connection_id")) }
+        }
+        return result.filter { it.connectionId in active }
             .groupBy { it.projectId to it.deviceId }
             .values
             .map { connections -> connections.maxBy { it.connectedAt } }
@@ -215,6 +243,18 @@ class PulseConnectionLogic(
         // Each pair is the public online key and a short-lived replacement
         // marker outside the online scan. Fence late heartbeats in the same
         // operation as publishing the successor, even on rapid A -> B -> C.
+        internal const val EXPIRE_HISTORY = """
+            WITH stale AS (
+                SELECT id FROM pulse_client_connections
+                WHERE disconnected_at IS NULL AND last_heartbeat_at < :cutoff
+                ORDER BY last_heartbeat_at, id LIMIT 256 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE pulse_client_connections AS c
+            SET disconnected_at=:now, disconnect_reason='heartbeat_expired'
+            FROM stale WHERE c.id=stale.id AND c.disconnected_at IS NULL
+              AND c.last_heartbeat_at < :cutoff
+        """
+
         private const val PUBLISH_ONLINE = """
             for i=3,#KEYS,2 do
                 redis.call('SET', KEYS[i+1], '1', 'EX', ARGV[2])
@@ -230,3 +270,5 @@ class PulseConnectionLogic(
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     }
 }
+
+internal class ExpiredHeartbeat : Exception()

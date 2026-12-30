@@ -16,6 +16,7 @@ import logic.PulseConnectionLogic
 import queue.PulseQueue
 import logic.UpdateCheckResult
 import platform.posix.getenv
+import kotlin.time.TimeSource
 
 /** One reactor and a fresh set of bounded request queues per service generation. */
 @Service("pulse-msgtrans-ingest")
@@ -70,9 +71,22 @@ class PulseIngestServer(
         try {
             coroutineScope {
                 startHandlers()
+                val history = launch {
+                    while (isActive) {
+                        try {
+                            connections.expireHistory(nowMs())
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (failure: Exception) {
+                            log.warn("pulse history expiry failed: ${failure::class.simpleName}")
+                        }
+                        delay(PulseConnectionLogic.HEARTBEAT_MS)
+                    }
+                }
                 try {
                     listener.run()
                 } finally {
+                    history.cancel()
                     batches.close()
                     updateQueries.close()
                     clientConnectRequests.close()
@@ -153,6 +167,8 @@ class PulseIngestServer(
                             )))
                             continue
                         }
+                        val queuedMs = query.enqueued.elapsedNow().inWholeMilliseconds
+                        val started = TimeSource.Monotonic.markNow()
                         val decision = try {
                             val invalid = clientConnectRejection(request)
                                 ?: apps.ingestRejection(request.appId, request.platform, request.packageName)?.detail
@@ -193,6 +209,10 @@ class PulseIngestServer(
                                 ),
                             )
                         }
+                        val handlerMs = started.elapsedNow().inWholeMilliseconds
+                        if (queuedMs + handlerMs >= 1_000) {
+                            log.warn("pulse registration slow queueMs=$queuedMs handlerMs=$handlerMs closed=${query.closed.isCompleted}")
+                        }
                         decision.connectedClient?.let { client ->
                             trackDisconnect(query.closed, client.connectionId, disconnects)
                         }
@@ -220,6 +240,10 @@ class PulseIngestServer(
                             ),
                         ),
                     )
+                } catch (_: logic.ExpiredHeartbeat) {
+                    // Force a fresh registration on resume, including older SDKs.
+                    query.reply.complete(null)
+                    continue
                 } catch (t: IllegalArgumentException) {
                     PulseWireResponse(code = 403, msg = t.message)
                 } catch (t: CancellationException) {
@@ -289,9 +313,13 @@ class PulseIngestServer(
                     val auth = connectedClient ?: return@onRequest IngestCodec.encodeEmptyResponse(
                         PulseWireResponse(code = 401, msg = "CLIENT_CONNECT is required before this request"),
                     )
-                    val reply = CompletableDeferred<ByteArray>()
-                    if (heartbeats.trySend(HeartbeatQuery(payload, auth, reply)).isSuccess) reply.await()
-                    else IngestCodec.encodeHeartbeatResponse(
+                    val reply = CompletableDeferred<ByteArray?>()
+                    if (heartbeats.trySend(HeartbeatQuery(payload, auth, reply)).isSuccess) {
+                        reply.await() ?: run {
+                            conn.close()
+                            IngestCodec.encodeHeartbeatResponse(PulseWireResponse(code = 410, msg = "registration expired"))
+                        }
+                    } else IngestCodec.encodeHeartbeatResponse(
                         PulseWireResponse(code = 429, msg = "heartbeat service overloaded"),
                     )
                 }
@@ -349,12 +377,13 @@ class PulseIngestServer(
         val payload: ByteArray,
         val reply: CompletableDeferred<ClientConnectDecision>,
         val closed: Deferred<Unit>,
+        val enqueued: TimeSource.Monotonic.ValueTimeMark = TimeSource.Monotonic.markNow(),
     )
 
     private class HeartbeatQuery(
         val payload: ByteArray,
         val connectedClient: ConnectedClient,
-        val reply: CompletableDeferred<ByteArray>,
+        val reply: CompletableDeferred<ByteArray?>,
     )
 
     private data class ClientConnectDecision(
