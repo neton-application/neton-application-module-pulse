@@ -3,6 +3,7 @@ package queue
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -11,6 +12,16 @@ import kotlin.test.assertTrue
  * retry ordering, the attempt budget, dead-lettering, and replay.
  */
 class PulseQueueTest {
+
+    @Test
+    fun duplicateAcknowledgementDoesNotAdvanceCounters() = runTest {
+        val (_, q) = queue()
+        q.enqueue("batch", nowMs = 1)
+        val batch = checkNotNull(q.dequeue())
+        q.onPersisted(batch)
+        assertFailsWith<IllegalStateException> { q.onPersisted(batch) }
+        assertEquals(1L, q.counters().consumed)
+    }
 
     private fun queue() = FakeRedis().let { it to PulseQueue(it) }
 

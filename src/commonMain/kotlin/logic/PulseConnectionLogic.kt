@@ -99,13 +99,14 @@ class PulseConnectionLogic(
     }
 
     suspend fun disconnected(connectionId: String, nowMs: Long, reason: String = "socket_closed") {
-        redis.delete(key(connectionId))
         db.execute(
             """UPDATE pulse_client_connections
                SET disconnected_at=COALESCE(disconnected_at,:now), disconnect_reason=COALESCE(disconnect_reason,:reason)
                WHERE connection_id=:id""",
             mapOf("now" to nowMs, "reason" to reason, "id" to connectionId),
         )
+        // Redis expiry is a fallback. Never skip the durable close on cache failure.
+        redis.delete(key(connectionId))
     }
 
     suspend fun listOnline(projectId: String? = null): List<PulseOnlineConnection> {

@@ -77,7 +77,6 @@ class PulseIngestServer(
                     updateQueries.close()
                     clientConnectRequests.close()
                     heartbeats.close()
-                    disconnects.close()
                 }
             }
         } finally {
@@ -131,48 +130,59 @@ class PulseIngestServer(
         // CLIENT_CONNECT is the first request on a connection. Database-backed App/package policy
         // stays on the main scope; the reactor receives only the immutable accepted identity.
         launch {
-            for (query in clientConnectRequests) {
-                val decision = try {
-                    val request = IngestCodec.decodeClientConnect(query.payload)
-                    val invalid = clientConnectRejection(request)
-                        ?: apps.ingestRejection(request.appId, request.platform, request.packageName)?.detail
-                    if (invalid != null) {
-                        ClientConnectDecision(
-                            IngestCodec.encodeClientConnectResponse(
-                                PulseWireResponse(code = 403, msg = invalid),
-                            ),
-                        )
-                    } else {
-                        val collectKinds = apps.collectKinds(request.appId, request.platform)
-                        val connectionId = newConnectionId()
-                        connections.connected(request, connectionId, nowMs())
-                        val connectedClient = ConnectedClient(request, connectionId)
-                        ClientConnectDecision(
-                            IngestCodec.encodeClientConnectResponse(
-                                PulseWireResponse(
-                                    code = 0,
-                                    data = ClientConnectResult(
-                                        connected = true,
-                                        protocolVersion = request.protocolVersion,
-                                        connectionId = connectionId,
-                                        serverTimeMs = nowMs(),
-                                        collectKinds = collectKinds,
+            // This job owns the producers. Close their channel only after the
+            // last registered connection has delivered its close notification.
+            try {
+                coroutineScope {
+                    for (query in clientConnectRequests) {
+                        val decision = try {
+                            val request = IngestCodec.decodeClientConnect(query.payload)
+                            val invalid = clientConnectRejection(request)
+                                ?: apps.ingestRejection(request.appId, request.platform, request.packageName)?.detail
+                            if (invalid != null) {
+                                ClientConnectDecision(
+                                    IngestCodec.encodeClientConnectResponse(
+                                        PulseWireResponse(code = 403, msg = invalid),
                                     ),
+                                )
+                            } else {
+                                val collectKinds = apps.collectKinds(request.appId, request.platform)
+                                val connectionId = newConnectionId()
+                                connections.connected(request, connectionId, nowMs())
+                                val connectedClient = ConnectedClient(request, connectionId)
+                                ClientConnectDecision(
+                                    IngestCodec.encodeClientConnectResponse(
+                                        PulseWireResponse(
+                                            code = 0,
+                                            data = ClientConnectResult(
+                                                connected = true,
+                                                protocolVersion = request.protocolVersion,
+                                                connectionId = connectionId,
+                                                serverTimeMs = nowMs(),
+                                                collectKinds = collectKinds,
+                                            ),
+                                        ),
+                                    ),
+                                    connectedClient,
+                                )
+                            }
+                        } catch (t: CancellationException) {
+                            throw t
+                        } catch (t: Throwable) {
+                            ClientConnectDecision(
+                                IngestCodec.encodeClientConnectResponse(
+                                    PulseWireResponse(code = 400, msg = "invalid CLIENT_CONNECT payload"),
                                 ),
-                            ),
-                            connectedClient,
-                        )
+                            )
+                        }
+                        decision.connectedClient?.let { client ->
+                            trackDisconnect(query.closed, client.connectionId, disconnects)
+                        }
+                        query.reply.complete(decision)
                     }
-                } catch (t: CancellationException) {
-                    throw t
-                } catch (t: Throwable) {
-                    ClientConnectDecision(
-                        IngestCodec.encodeClientConnectResponse(
-                            PulseWireResponse(code = 400, msg = "invalid CLIENT_CONNECT payload"),
-                        ),
-                    )
                 }
-                query.reply.complete(decision)
+            } finally {
+                disconnects.close()
             }
         }
         launch {
@@ -205,13 +215,9 @@ class PulseIngestServer(
         }
         launch {
             for (connectionId in disconnects) {
-                try {
-                    connections.disconnected(connectionId, nowMs())
-                } catch (t: CancellationException) {
-                    throw t
-                } catch (t: Throwable) {
-                    log.warn("pulse disconnect tracking failed: ${t.message}")
-                }
+                retryCleanup(
+                    onFailure = { log.warn("pulse disconnect tracking failed: ${it.message}") },
+                ) { connections.disconnected(connectionId, nowMs()) }
             }
         }
         // Main-scope coroutine: answer update checks, which need the database.
@@ -240,9 +246,10 @@ class PulseIngestServer(
 
     private fun configureConnection(conn: Connection) {
         var connectedClient: ConnectedClient? = null
-        conn.onClose {
-            connectedClient?.connectionId?.let { disconnects.trySend(it) }
-        }
+        // A peer can disappear during the database round trip, before
+        // connectedClient is published to the request handler.
+        val closed = CompletableDeferred<Unit>()
+        conn.onClose { closed.complete(Unit) }
         conn.onRequest { payload, bizType ->
             when (bizType) {
                 PulseBizType.CLIENT_CONNECT -> {
@@ -250,7 +257,7 @@ class PulseIngestServer(
                         PulseWireResponse(code = 409, msg = "CLIENT_CONNECT already completed"),
                     )
                     val reply = CompletableDeferred<ClientConnectDecision>()
-                    if (clientConnectRequests.trySend(ClientConnectQuery(payload, reply)).isFailure) {
+                    if (clientConnectRequests.trySend(ClientConnectQuery(payload, reply, closed)).isFailure) {
                         IngestCodec.encodeClientConnectResponse(
                             PulseWireResponse(code = 429, msg = "CLIENT_CONNECT service overloaded"),
                         )
@@ -323,6 +330,7 @@ class PulseIngestServer(
     private class ClientConnectQuery(
         val payload: ByteArray,
         val reply: CompletableDeferred<ClientConnectDecision>,
+        val closed: Deferred<Unit>,
     )
 
     private class HeartbeatQuery(

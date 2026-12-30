@@ -48,7 +48,7 @@ class PulseQueue(private val redis: RedisClient) {
 
     /** Counted per batch; per-event totals are a database question, not a queue one. */
     suspend fun onPersisted(envelope: Envelope) {
-        redis.lrem(PROCESSING, 1, envelope.receipt)
+        check(redis.lrem(PROCESSING, 1, envelope.receipt) == 1L) { "Missing Pulse processing receipt" }
         redis.incr(COUNTER_CONSUMED)
     }
 

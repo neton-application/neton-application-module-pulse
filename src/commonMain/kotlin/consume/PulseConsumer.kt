@@ -1,5 +1,6 @@
 package consume
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,45 +47,72 @@ class PulseConsumer(
 
     override suspend fun start() {
         scope.launch {
-            val recovered = queue.recoverProcessing()
-            if (recovered > 0) log.warn("pulse recovered $recovered unacknowledged batches")
-            log.info("pulse consumer started (work=${PulseQueue.WORK} retry=${PulseQueue.RETRY} dead=${PulseQueue.DEAD})")
+            // A Redis failure may occur after LMOVE but before reading its reply,
+            // or after the DB commit and before LREM. Reclaim before resuming.
+            var recover = true
+            var backoff = idleDelayMs
             while (isActive) {
-                var handled = 0
-                while (handled < burst && isActive) {
-                    val envelope = queue.dequeue() ?: break
-                    handled++
-                    try {
-                        val batch = IngestCodec.decodeBatch(envelope.payload.encodeToByteArray())
-                        val rows = IngestCodec.toRows(batch)
-                        ingest.persist(rows)
-                        queue.onPersisted(envelope)
-                        // Derived from the events, after they are safely written. A failure here
-                        // must not cost the batch: the raw event is the record, the audit alert is
-                        // a view of it that can always be rebuilt.
-                        val now = nowMs()
-                        try {
-                            audit.evaluate(rows, now)
-                        } catch (t: Throwable) {
-                            log.warn("pulse audit evaluation failed: ${t.message}")
-                        }
-                        try {
-                            crashes.aggregate(rows, now)
-                        } catch (t: Throwable) {
-                            log.warn("pulse crash aggregation failed: ${t.message}")
-                        }
-                    } catch (t: Throwable) {
-                        // Both failure modes land here on purpose. A malformed payload will never
-                        // parse no matter how often it is retried, but it still goes through the
-                        // same attempt budget rather than being discarded, so it ends up visible in
-                        // the dead letter list instead of vanishing into a log line.
-                        val reason = t.message ?: t.toString()
-                        queue.onFailed(envelope, reason, maxAttempts)
-                        log.warn("pulse consumer failed a batch (attempt ${envelope.attempts + 1}/$maxAttempts): $reason")
+                try {
+                    if (recover) {
+                        val recovered = queue.recoverProcessing()
+                        if (recovered > 0) log.warn("pulse recovered $recovered unacknowledged batches")
+                        recover = false
                     }
+                    var handled = 0
+                    while (handled < burst && isActive) {
+                        val envelope = queue.dequeue() ?: break
+                        consume(envelope)
+                        handled++
+                    }
+                    backoff = idleDelayMs
+                    if (handled == 0) delay(idleDelayMs)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (failure: Exception) {
+                    recover = true
+                    log.warn("pulse queue unavailable; retry in ${backoff}ms: ${failure.message}")
+                    delay(backoff)
+                    backoff = (backoff * 2).coerceAtMost(5_000)
                 }
-                if (handled == 0) delay(idleDelayMs)
             }
+        }
+    }
+
+    private suspend fun consume(envelope: PulseQueue.Envelope) {
+        val rows = try {
+            IngestCodec.toRows(IngestCodec.decodeBatch(envelope.payload.encodeToByteArray()))
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            queue.onFailed(envelope, failure.message ?: failure.toString(), maxAttempts)
+            return
+        }
+        try {
+            ingest.persist(rows)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // Keep the claim durable during a transient database interruption.
+            // Bounded retries also prevent a bad row blocking the entire queue.
+            val delayMs = 500L shl envelope.attempts.coerceIn(0, 4)
+            log.warn("pulse persistence failed (attempt ${envelope.attempts + 1}/$maxAttempts): ${failure.message}")
+            delay(delayMs)
+            queue.onFailed(envelope, failure.message ?: failure.toString(), maxAttempts)
+            return
+        }
+        // Redis acknowledgement errors are not database failures and must not
+        // exhaust a valid batch's retry budget.
+        queue.onPersisted(envelope)
+        val now = nowMs()
+        try {
+            audit.evaluate(rows, now)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            log.warn("pulse audit evaluation failed: ${failure.message}")
+        }
+        try {
+            crashes.aggregate(rows, now)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            log.warn("pulse crash aggregation failed: ${failure.message}")
         }
     }
 
