@@ -73,6 +73,25 @@ class FakeRedis : RedisClient {
     override suspend fun setIfAbsent(key: String, value: String, pxMillis: Long): Boolean = unsupported("setIfAbsent")
     override suspend fun scriptLoad(script: String): String = unsupported("scriptLoad")
     override suspend fun evalToLong(script: String, keys: List<String>, args: List<String>): Long? {
+        if (keys.size == 3 && keys.first() == PulseQueue.RETRY) {
+            if (list(keys.last()).isNotEmpty()) return -1L
+            var bytes = 0
+            for (source in keys.take(2)) {
+                while (list(keys.last()).size < args.single().toInt()) {
+                    val raw = list(source).firstOrNull() ?: break
+                    bytes += raw.encodeToByteArray().size
+                    if (list(keys.last()).isNotEmpty() && bytes > 524288) return list(keys.last()).size.toLong()
+                    lmove(source, keys.last())
+                }
+            }
+            return list(keys.last()).size.toLong()
+        }
+        if ("INCRBY" in script) {
+            if (list(keys.first()) != args) return 0L
+            list(keys.first()).clear()
+            repeat(args.size) { incr(keys.last()) }
+            return args.size.toLong()
+        }
         if (args.size == 1) {
             when (keys.last()) {
                 "pulse:ingest:stat:enqueued" -> rpush(keys.first(), args.single())

@@ -33,7 +33,11 @@ object PulseRuntimeBootstrap {
         val queue = PulseQueue(redis, getenv("PULSE_CONSUMER_ID")?.toKString())
         ctx.bind(PulseQueue::class, queue)
 
-        val consumer = PulseConsumer(queue, ingestLogic, auditLogic, crashLogic, loggerFactory.get("pulse.consumer"))
+        val consumer = PulseConsumer(
+            queue, ingestLogic, auditLogic, crashLogic, loggerFactory.get("pulse.consumer"),
+            groupSize = getenv("PULSE_CONSUMER_GROUP_SIZE")?.toKString()?.toInt()?.also { require(it in 1..32) } ?: 32,
+            trace = getenv("PULSE_DRAIN_TRACE")?.toKString() == "1",
+        )
 
         ctx.lifecycle.register("pulse-consumer", consumer)
     }

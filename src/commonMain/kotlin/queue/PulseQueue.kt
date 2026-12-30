@@ -55,6 +55,25 @@ class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
         return decode(raw)
     }
 
+    /** One exclusive worker owns this slot. Never hand out a partial claim. */
+    internal suspend fun claimGroup(limit: Int): List<Envelope> {
+        require(limit in 1..32)
+        val count = checkNotNull(redis.evalToLong(
+            CLAIM_GROUP, listOf(RETRY, WORK, processingKey), listOf(limit.toString()),
+        )).toInt()
+        check(count in 0..limit) { "Pulse slot has outstanding receipts" }
+        if (count == 0) return emptyList()
+        val receipts = redis.lrange(processingKey, 0, count - 1)
+        check(receipts.size == count) { "Incomplete Pulse claim" }
+        return receipts.map { checkNotNull(decode(it)) }
+    }
+
+    internal suspend fun confirmGroup(group: List<Envelope>) {
+        require(group.size in 1..32)
+        val result = redis.evalToLong(ACK_GROUP, listOf(processingKey, COUNTER_CONSUMED), group.map { it.receipt })
+        check(result == group.size.toLong()) { "Unconfirmed Pulse group" }
+    }
+
     /** Counted per batch; per-event totals are a database question, not a queue one. */
     suspend fun onPersisted(envelope: Envelope) {
         val result = redis.evalToLong(ACK, listOf(processingKey, COUNTER_CONSUMED), listOf(envelope.receipt))
@@ -175,6 +194,33 @@ class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
     companion object {
         // A node restart between the list mutation and INCR used to skew the
         // counters. Never retry an ambiguous reply with separate commands.
+        // Bound response memory even if many large uploads arrive together.
+        // Always admit one item to avoid starving a large head of queue.
+        private const val CLAIM_GROUP = """
+            if redis.call('LLEN', KEYS[3]) ~= 0 then return -1 end
+            local count, bytes = 0, 0
+            for i=1,2 do
+                while count < tonumber(ARGV[1]) do
+                    local item = redis.call('LINDEX', KEYS[i], 0)
+                    if not item then break end
+                    if count > 0 and bytes + #item > 524288 then return count end
+                    redis.call('LMOVE', KEYS[i], KEYS[3], 'LEFT', 'RIGHT')
+                    bytes = bytes + #item
+                    count = count + 1
+                end
+            end
+            return count
+        """
+        private const val ACK_GROUP = """
+            if redis.call('LLEN', KEYS[1]) ~= #ARGV then return 0 end
+            for i=1,#ARGV do
+                if redis.call('LINDEX', KEYS[1], i-1) ~= ARGV[i] then return 0 end
+            end
+            for i=1,#ARGV do redis.call('LREM', KEYS[1], 1, ARGV[i]) end
+            redis.call('INCRBY', KEYS[2], #ARGV)
+            return #ARGV
+        """
+
         private const val ENQUEUE = """
             redis.call('RPUSH', KEYS[1], ARGV[1])
             redis.call('INCR', KEYS[2])

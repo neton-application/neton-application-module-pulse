@@ -60,6 +60,35 @@ class PulseQueueTest {
         assertEquals(2L, b.counters().consumed)
     }
 
+    @Test
+    fun groupRequiresExactReceiptsAndCanBeReclaimed() = runTest {
+        val (redis, q) = queue()
+        repeat(4) { q.enqueue("payload$it", it.toLong()) }
+        val group = q.claimGroup(3)
+        assertEquals(3, group.size)
+        assertFailsWith<IllegalStateException> { q.claimGroup(3) }
+        assertFailsWith<IllegalStateException> { q.confirmGroup(group.reversed()) }
+        val restarted = PulseQueue(redis)
+        assertEquals(3, restarted.recoverProcessing())
+        val all = restarted.claimGroup(32)
+        assertEquals(List(4) { "payload$it" }, all.map { it.payload })
+        restarted.confirmGroup(all)
+        assertFailsWith<IllegalStateException> { restarted.confirmGroup(all) }
+        assertEquals(4, restarted.counters().consumed)
+        assertTrue(restarted.claimGroup(32).isEmpty())
+    }
+
+    @Test
+    fun oversizedHeadMakesProgressAlone() = runTest {
+        val (_, q) = queue()
+        q.enqueue("a".repeat(524289), 0)
+        q.enqueue("small", 1)
+        val group = q.claimGroup(32)
+        assertEquals(1, group.size)
+        q.confirmGroup(group)
+        assertEquals("small", q.claimGroup(32).single().payload)
+    }
+
     private fun queue() = FakeRedis().let { it to PulseQueue(it) }
 
     @Test

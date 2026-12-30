@@ -16,3 +16,11 @@ Allow EVAL plus the underlying Redis commands on the queue keys. In particular e
 2. Inspect dead letters and correct the persistence error or package policy. Replay does not bypass validation.
 3. With pipeline operation permission, POST to `/admin/pulse/pipeline/replay?limit=1000`. Recheck depth after each call. Concurrent operators may move fewer records than requested. An ambiguous network result requires a fresh inspection.
 4. Verify event IDs, project and package in PostgreSQL. Delivery is at least once. Unacknowledged writes may be resent. Counter totals alone cannot establish completeness, especially after rejected batches or replays.
+
+## Recovery throughput
+
+`PULSE_CONSUMER_GROUP_SIZE` defaults to 32 and accepts 1–32. Set 1 for the previous single-batch path. The grouped path requires LLEN, LINDEX, LMOVE, LRANGE, LREM and INCRBY in addition to the existing commands. Verify script permissions before rollout. Do not share one processing slot across live processes.
+
+One worker claims retry entries first. A group is limited to 512 KiB of encoded receipts, with one oversized head admitted for forward progress. More than 512 events or a decode/insert failure falls back to individual processing and retry budgets. The worker compares all ordered receipts before acknowledging the group. After an ambiguous acknowledgement, normal recovery and PostgreSQL event ID deduplication apply.
+
+Set `PULSE_DRAIN_TRACE=1` only during diagnostics. Successful groups emit batch and row counts, Redis claim and receipt-read time (claimUs), database persistence wall time (persistUs), and Redis acknowledgement time (ackUs). These include scheduling and transport. They exclude idle polling, time queued before claim, decoding, audit and crash aggregation.

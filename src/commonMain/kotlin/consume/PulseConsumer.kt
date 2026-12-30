@@ -15,6 +15,8 @@ import logic.PulseIngestLogic
 import neton.core.component.NetonLifecycle
 import neton.logging.Logger
 import queue.PulseQueue
+import kotlin.time.TimeSource
+import model.PulseEvent
 
 /**
  * Drains the ingest queue into the database.
@@ -41,6 +43,8 @@ class PulseConsumer(
     private val idleDelayMs: Long = 200,
     private val burst: Int = 64,
     private val maxAttempts: Int = 5,
+    private val groupSize: Int = 32,
+    private val trace: Boolean = false,
 ) : NetonLifecycle {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -60,9 +64,16 @@ class PulseConsumer(
                     }
                     var handled = 0
                     while (handled < burst && isActive) {
-                        val envelope = queue.dequeue() ?: break
-                        consume(envelope)
-                        handled++
+                        val start = TimeSource.Monotonic.markNow()
+                        val group = if (groupSize == 1) listOfNotNull(queue.dequeue())
+                            else queue.claimGroup(minOf(groupSize, burst - handled))
+                        if (group.isEmpty()) break
+                        val claimUs = start.elapsedNow().inWholeMicroseconds
+                        if (groupSize == 1 || !consumeGroup(group, claimUs)) {
+                            // Isolate malformed or failed batches. Preserve each retry budget.
+                            for (envelope in group) consume(envelope)
+                        }
+                        handled += group.size
                     }
                     backoff = idleDelayMs
                     if (handled == 0) delay(idleDelayMs)
@@ -76,6 +87,35 @@ class PulseConsumer(
                 }
             }
         }
+    }
+
+    private suspend fun consumeGroup(group: List<PulseQueue.Envelope>, claimUs: Long): Boolean {
+        val batches = try {
+            group.map { IngestCodec.toRows(IngestCodec.decodeBatch(it.payload.encodeToByteArray())) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            return false
+        }
+        // Bound SQL parameters and preserve per-batch side effects for non-events.
+        if (batches.sumOf { it.size } > 512) return false
+        val rows = batches.flatten()
+        val start = TimeSource.Monotonic.markNow()
+        try {
+            ingest.persist(rows)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            return false
+        }
+        val persisted = start.elapsedNow().inWholeMicroseconds
+        queue.confirmGroup(group)
+        if (trace) {
+            val ack = start.elapsedNow().inWholeMicroseconds - persisted
+            println("pulse-drain batches=${group.size} rows=${rows.size} claimUs=$claimUs persistUs=$persisted ackUs=$ack")
+        }
+        for (batch in batches) afterCommit(batch)
+        return true
     }
 
     private suspend fun consume(envelope: PulseQueue.Envelope) {
@@ -101,6 +141,10 @@ class PulseConsumer(
         // Redis acknowledgement errors are not database failures and must not
         // exhaust a valid batch's retry budget.
         queue.onPersisted(envelope)
+        afterCommit(rows)
+    }
+
+    private suspend fun afterCommit(rows: List<PulseEvent>) {
         val now = nowMs()
         try {
             audit.evaluate(rows, now)
