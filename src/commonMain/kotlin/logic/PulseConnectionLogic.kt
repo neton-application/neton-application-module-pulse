@@ -49,11 +49,11 @@ class PulseConnectionLogic(
         // A process restart cannot always run every socket close callback. Once the same stable
         // device authenticates a replacement connection, close any unfinished history row so
         // PostgreSQL never claims that two sessions from that device are still open forever.
-        db.execute(
+        val replaced = db.fetchAll(
             """UPDATE pulse_client_connections
                SET disconnected_at=:now, disconnect_reason='replaced_by_reconnect'
                WHERE project_id=:project_id AND device_id=:device_id
-                 AND connection_id<>:connection_id AND disconnected_at IS NULL""",
+                 AND connection_id<>:connection_id AND disconnected_at IS NULL RETURNING connection_id""",
             mapOf(
                 "now" to nowMs,
                 "project_id" to online.projectId,
@@ -76,6 +76,7 @@ class PulseConnectionLogic(
             online.params(),
         )
         putOnline(online)
+        for (row in replaced) redis.delete(key(row.string("connection_id")))
     }
 
     suspend fun heartbeat(
@@ -87,14 +88,16 @@ class PulseConnectionLogic(
         require(heartbeat.sdkVersion.isBlank() || heartbeat.sdkVersion == connected.request.sdkVersion) {
             "heartbeat SDK version mismatch"
         }
-        val online = connected.request.toOnline(connected.connectionId, nowMs).copy(
-            connectedAt = online(connected.connectionId)?.connectedAt ?: nowMs,
-        )
-        putOnline(online)
-        db.execute(
-            "UPDATE pulse_client_connections SET last_heartbeat_at=:now WHERE connection_id=:id",
+        // A superseded socket must not refresh either its history or its TTL.
+        val active = db.fetchAll(
+            """UPDATE pulse_client_connections SET last_heartbeat_at=:now
+               WHERE connection_id=:id AND disconnected_at IS NULL RETURNING connected_at""",
             mapOf("now" to nowMs, "id" to connected.connectionId),
-        )
+        ).singleOrNull()
+        requireNotNull(active) { "Pulse connection closed or replaced" }
+        putOnline(connected.request.toOnline(connected.connectionId, nowMs).copy(
+            connectedAt = active.long("connected_at"),
+        ))
         return ClientHeartbeatResult(true, nowMs, heartbeatIntervalMs = HEARTBEAT_MS)
     }
 
@@ -126,7 +129,7 @@ class PulseConnectionLogic(
         return result
             .groupBy { it.projectId to it.deviceId }
             .values
-            .map { connections -> connections.maxBy { it.lastHeartbeatAt } }
+            .map { connections -> connections.maxBy { it.connectedAt } }
             .sortedByDescending { it.lastHeartbeatAt }
     }
 
@@ -157,11 +160,6 @@ class PulseConnectionLogic(
             sdkRows.map { PulseSdkVersionCount(it.string("sdk_version"), it.long("devices"), it.long("sessions")) },
         )
     }
-
-    private suspend fun online(connectionId: String): PulseOnlineConnection? =
-        redis.getValue(key(connectionId))?.let {
-            runCatching { json.decodeFromString(PulseOnlineConnection.serializer(), it) }.getOrNull()
-        }
 
     private suspend fun putOnline(value: PulseOnlineConnection) {
         redis.set(key(value.connectionId), json.encodeToString(PulseOnlineConnection.serializer(), value), ONLINE_TTL_SECONDS.seconds)

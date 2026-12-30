@@ -135,8 +135,25 @@ class PulseIngestServer(
             try {
                 coroutineScope {
                     for (query in clientConnectRequests) {
+                        // Slow storage can outlive a client timeout. A queued, closed
+                        // socket must not replace a newer registration on recovery.
+                        if (query.closed.isCompleted) {
+                            query.reply.complete(ClientConnectDecision(IngestCodec.encodeClientConnectResponse(
+                                PulseWireResponse(code = 503, msg = "connection closed"),
+                            )))
+                            continue
+                        }
+                        val request = try {
+                            IngestCodec.decodeClientConnect(query.payload)
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            query.reply.complete(ClientConnectDecision(IngestCodec.encodeClientConnectResponse(
+                                PulseWireResponse(code = 400, msg = "invalid CLIENT_CONNECT payload"),
+                            )))
+                            continue
+                        }
                         val decision = try {
-                            val request = IngestCodec.decodeClientConnect(query.payload)
                             val invalid = clientConnectRejection(request)
                                 ?: apps.ingestRejection(request.appId, request.platform, request.packageName)?.detail
                             if (invalid != null) {
@@ -148,6 +165,7 @@ class PulseIngestServer(
                             } else {
                                 val collectKinds = apps.collectKinds(request.appId, request.platform)
                                 val connectionId = newConnectionId()
+                                check(!query.closed.isCompleted) { "connection closed during registration" }
                                 connections.connected(request, connectionId, nowMs())
                                 val connectedClient = ConnectedClient(request, connectionId)
                                 ClientConnectDecision(
@@ -171,7 +189,7 @@ class PulseIngestServer(
                         } catch (t: Throwable) {
                             ClientConnectDecision(
                                 IngestCodec.encodeClientConnectResponse(
-                                    PulseWireResponse(code = 400, msg = "invalid CLIENT_CONNECT payload"),
+                                    PulseWireResponse(code = 503, msg = "registration service unavailable"),
                                 ),
                             )
                         }
