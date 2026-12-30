@@ -65,7 +65,7 @@ class PulseIngestHttpController(
         }
         // Re-encoded rather than forwarding the original bytes, so exactly one shape reaches the
         // queue no matter which entry point produced it.
-        queue.enqueue(IngestCodec.json.encodeToString(ingest.IngestBatch.serializer(), batch), nowMs())
+        queue.accept(batch, IngestCodec.json.encodeToString(ingest.IngestBatch.serializer(), batch), nowMs())
         return IngestResponse(batch.events.size)
     }
 

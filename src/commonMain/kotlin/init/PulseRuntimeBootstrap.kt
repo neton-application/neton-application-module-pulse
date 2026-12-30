@@ -30,7 +30,7 @@ object PulseRuntimeBootstrap {
 
         // One queue instance shared by both ends, and bound into the context so the admin
         // controller can report on and operate the very same lists the pipeline uses.
-        val queue = PulseQueue(redis, getenv("PULSE_CONSUMER_ID")?.toKString())
+        val queue = PulseQueue(redis, getenv("PULSE_CONSUMER_ID")?.toKString()) { ingestLogic.persist(it) }
         ctx.bind(PulseQueue::class, queue)
 
         val consumer = PulseConsumer(

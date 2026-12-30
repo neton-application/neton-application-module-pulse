@@ -99,7 +99,7 @@ class PulseConsumer(
         }
         // Bound SQL parameters and preserve per-batch side effects for non-events.
         if (batches.sumOf { it.size } > 512) return false
-        val rows = batches.flatten()
+        val rows = batches.filterIndexed { i, _ -> !group[i].eventsCommitted }.flatten()
         val start = TimeSource.Monotonic.markNow()
         try {
             ingest.persist(rows)
@@ -127,7 +127,7 @@ class PulseConsumer(
             return
         }
         try {
-            ingest.persist(rows)
+            if (!envelope.eventsCommitted) ingest.persist(rows)
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             // Keep the claim durable during a transient database interruption.

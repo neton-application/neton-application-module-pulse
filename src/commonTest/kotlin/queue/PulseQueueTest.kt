@@ -12,6 +12,26 @@ import kotlin.test.assertTrue
  * retry ordering, the attempt budget, dead-lettering, and replay.
  */
 class PulseQueueTest {
+    @Test
+    fun commitPrecedesRedisAndFailedCommitDoesNotDispatch() = runTest {
+        val (redis, reader) = queue()
+        val batch = ingest.IngestBatch(events = listOf(ingest.IngestEvent("id", 1, "s", "custom", "n")))
+        val text = ingest.IngestCodec.json.encodeToString(ingest.IngestBatch.serializer(), batch)
+        val failing = PulseQueue(redis) { error("database unavailable") }
+        assertFailsWith<IllegalStateException> { failing.accept(batch, text, 1) }
+        assertNull(reader.dequeue())
+        val writer = PulseQueue(redis) { rows ->
+            assertNull(reader.dequeue())
+            assertEquals("id", rows.single().eventId)
+        }
+        writer.accept(batch, text, 1)
+        val stored = checkNotNull(reader.dequeue())
+        assertTrue(stored.eventsCommitted)
+        assertEquals(text, stored.payload)
+        reader.enqueue("legacy", 2)
+        assertEquals(false, checkNotNull(reader.dequeue()).eventsCommitted)
+    }
+
 
     @Test
     fun lostScriptReplyDoesNotTriggerASecondMutation() = runTest {

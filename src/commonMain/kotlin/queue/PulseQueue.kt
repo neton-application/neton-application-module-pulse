@@ -4,6 +4,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import neton.redis.RedisClient
+import ingest.IngestBatch
+import ingest.IngestCodec
+import model.PulseEvent
 
 /**
  * The ingest queue: one Redis list for work, one for retries, one for what could not be written.
@@ -12,11 +15,15 @@ import neton.redis.RedisClient
  * The msgtrans endpoint accepts batches at connection speed; the database writes at database speed;
  * and a restart in between must not lose what was already acknowledged to a client.
  *
- * Delivery is at-least-once. A batch is acknowledged to the client only once it is on [WORK], and
+ * Delivery is at-least-once. A batch is acknowledged to the client only after event commit and dispatch to [WORK], and
  * a batch whose write fails goes back for another attempt rather than being dropped. Duplicates
  * are therefore expected, and are absorbed by the idempotent insert on `event_id`.
  */
-class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
+class PulseQueue(
+    private val redis: RedisClient,
+    consumerId: String? = null,
+    private val commitEvents: suspend (List<PulseEvent>) -> Unit = { error("Pulse persistence not bound") },
+) {
     // Stable replica IDs own separate in-flight lists. Work and retry stay shared.
     // Unconfigured singletons keep their existing key, including crash recovery.
     private val processingKey = consumerId?.let {
@@ -40,10 +47,19 @@ class PulseQueue(private val redis: RedisClient, consumerId: String? = null) {
         val lastError: String? = null,
         /** Exact Redis value in PROCESSING; local acknowledgement token, never serialized. */
         @Transient val receipt: String = "",
+        // Absent on legacy work and operator-replayed policy rejections.
+        val eventsCommitted: Boolean = false,
     )
 
-    suspend fun enqueue(payload: String, nowMs: Long) {
-        val raw = json.encodeToString(Envelope.serializer(), Envelope(payload, 0, nowMs))
+    // Both public transports use this boundary. Redis can lose even acknowledged
+    // writes on promotion. Commit first, then dispatch audit and crash processing.
+    suspend fun accept(batch: IngestBatch, payload: String, nowMs: Long) {
+        commitEvents(IngestCodec.toRows(batch))
+        enqueue(payload, nowMs, eventsCommitted = true)
+    }
+
+    internal suspend fun enqueue(payload: String, nowMs: Long, eventsCommitted: Boolean = false) {
+        val raw = json.encodeToString(Envelope.serializer(), Envelope(payload, 0, nowMs, eventsCommitted = eventsCommitted))
         check(redis.evalToLong(ENQUEUE, listOf(WORK, COUNTER_ENQUEUED), listOf(raw)) == 1L) {
             "Unconfirmed Pulse enqueue"
         }

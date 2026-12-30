@@ -60,6 +60,9 @@ class PulseConnectionLogic(
         // Serialize registrations for one project/device across replicas. The
         // UPDATE must take its snapshot after the previous transaction commits.
         val replaced = db.transaction {
+            // Bound lock contention below the SDK request deadline. SET LOCAL
+            // never leaks this policy to the next borrower of the connection.
+            execute("SET LOCAL lock_timeout = '1000ms'", emptyMap())
             fetchAll(
                 "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(:slot, 0))",
                 mapOf("slot" to "${online.projectId.length}:${online.projectId}${online.deviceId}"),

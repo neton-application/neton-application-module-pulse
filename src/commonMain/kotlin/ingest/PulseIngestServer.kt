@@ -123,7 +123,7 @@ class PulseIngestServer(
                         identity.projectId, identity.platform, identity.packageName,
                     )
                     if (rejected == null) {
-                        queue.enqueue(text, nowMs())
+                        queue.accept(decoded, text, nowMs())
                     } else {
                         // Permanent configuration rejection. Keep the raw batch in dead letters as
                         // evidence, acknowledge it so the client does not retry forever, and let an
@@ -151,9 +151,9 @@ class PulseIngestServer(
                     for (query in clientConnectRequests) {
                         // Slow storage can outlive a client timeout. A queued, closed
                         // socket must not replace a newer registration on recovery.
-                        if (query.closed.isCompleted) {
+                        if (query.closed.isCompleted || query.enqueued.elapsedNow().inWholeMilliseconds >= 10_000) {
                             query.reply.complete(ClientConnectDecision(IngestCodec.encodeClientConnectResponse(
-                                PulseWireResponse(code = 503, msg = "connection closed"),
+                                PulseWireResponse(code = 503, msg = "registration expired"),
                             )))
                             continue
                         }

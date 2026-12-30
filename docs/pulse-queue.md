@@ -1,5 +1,11 @@
 # Pulse queue operations
 
+## Event acknowledgement
+
+For policy-accepted batches both transports commit event rows in PostgreSQL before enqueueing Redis work. Only then may the client discard the batch. A failed enqueue can leave committed events behind. Keep the original event IDs on retry. The unique index absorbs repeated inserts. PostgreSQL must be available during upload and its own durability settings govern event survival.
+
+The envelope flag `eventsCommitted` skips a second insert. Legacy envelopes and policy dead letters default to false. Drain older producers before claiming this guarantee for all traffic. Redis still carries alert and crash work. A stale replica can lose that work even when the event rows survive. Policy rejections retain their separate dead-letter semantics.
+
 ## Deploying replicas
 
 Use one shared standalone Redis database with persistence enabled and one shared PostgreSQL database. Keep the same Redis key prefix on all replicas. Multi-key operations require a single Redis key space. Redis Cluster with keys in different slots is unverified.
@@ -23,9 +29,11 @@ Allow EVAL plus the underlying Redis commands on the queue keys. In particular e
 
 One worker claims retry entries first. A group is limited to 512 KiB of encoded receipts, with one oversized head admitted for forward progress. More than 512 events or a decode/insert failure falls back to individual processing and retry budgets. The worker compares all ordered receipts before acknowledging the group. After an ambiguous acknowledgement, normal recovery and PostgreSQL event ID deduplication apply.
 
-Set `PULSE_DRAIN_TRACE=1` only during diagnostics. Successful groups emit batch and row counts, Redis claim and receipt-read time (claimUs), database persistence wall time (persistUs), and Redis acknowledgement time (ackUs). These include scheduling and transport. They exclude idle polling, time queued before claim, decoding, audit and crash aggregation.
+Set `PULSE_DRAIN_TRACE=1` only during diagnostics. Successful groups emit batch and row counts, Redis claim and receipt-read time (claimUs), consumer-side persistence time for outstanding rows (persistUs), and Redis acknowledgement time (ackUs). These include scheduling and transport. They exclude the initial event commit, idle polling, time queued before claim, decoding, audit and crash aggregation.
 
 ## Replica presence
+
+The registration worker rejects entries queued for ten seconds or more with 503. Each database lock acquisition has a one-second transaction-local timeout. Excess admissions receive 429. These limits do not bound unrelated queries or transport time.
 
 Registration uses a PostgreSQL transaction-scoped advisory lock keyed by project and device. Keep READ COMMITTED isolation so that the statement after lock acquisition sees the previous commit. A hash collision can serialize unrelated registrations. Use the same primary for registration and the immediate post-publication read.
 
